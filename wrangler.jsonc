@@ -1,0 +1,13 @@
+{
+  "name": "tinyasr-web",
+  "compatibility_date": "2027-01-01",
+  "assets": {
+    "directory": "./"
+  },
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  }
+}
