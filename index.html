@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TinyASR Web — Chuyển giọng nói thành văn bản offline</title>
+  <meta name="description" content="Trải nghiệm mô hình chuyển giọng nói thành văn bản TinyASR (~35MB) của Telegram chạy 100% offline trên trình duyệt bằng WebAssembly.">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230f766e'/%3E%3Ccircle cx='16' cy='16' r='6' fill='%23ffffff'/%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main class="container">
+    <header class="header">
+      <div class="header-top">
+        <h1>TinyASR Tiếng Việt</h1>
+        <span class="badge" id="engine-badge">WebAssembly</span>
+      </div>
+      <p class="subtitle">
+        Chuyển giọng nói thành văn bản <strong>100% trên trình duyệt</strong> bằng mô hình ~35 MB của Telegram — không gửi âm thanh lên máy chủ.
+      </p>
+    </header>
+
+    <section class="controls-card" aria-label="Điều khiển ghi âm và chọn tệp">
+      <div class="controls-row">
+        <button id="btn-mic" class="btn btn-primary" disabled>
+          <span class="dot" aria-hidden="true"></span>
+          <span id="btn-mic-label">Ghi âm</span>
+        </button>
+
+        <div class="select-wrap">
+          <label for="select-lang" class="sr-only">Ngôn ngữ</label>
+          <select id="select-lang" disabled>
+            <option value="vi" selected>Tiếng Việt (~35 MB)</option>
+            <option value="en">Tiếng Anh (~33 MB)</option>
+          </select>
+        </div>
+
+        <label class="btn btn-secondary file-label" id="file-label">
+          <span>Chọn tệp âm thanh / video</span>
+          <input type="file" id="input-file" accept="audio/*,video/*" disabled>
+        </label>
+      </div>
+
+      <div id="download-box" class="download-box" hidden>
+        <div class="download-info">
+          <span id="download-text">Đang tải mô hình…</span>
+          <span id="download-size" class="mono">0 / 0 MB</span>
+        </div>
+        <div class="progress-track">
+          <div id="download-bar" class="progress-fill"></div>
+        </div>
+      </div>
+
+      <div class="status-row">
+        <div id="status-text" class="status-text">Đang khởi tạo WebAssembly…</div>
+        <div id="speed-metric" class="speed-metric mono" hidden></div>
+      </div>
+    </section>
+
+    <section class="player-wrap" id="player-wrap" hidden>
+      <video id="media-player" controls playsinline></video>
+      <p class="player-hint">Mẹo: Bấm vào bất kỳ từ nào bên dưới để nghe lại từ đúng thời điểm đó.</p>
+    </section>
+
+    <section class="transcript-card" id="drop-zone" aria-label="Kết quả văn bản">
+      <div class="transcript-toolbar">
+        <span class="toolbar-title">Văn bản nhận dạng</span>
+        <div class="toolbar-actions">
+          <button id="btn-copy" class="btn btn-ghost" disabled title="Sao chép văn bản">Sao chép</button>
+          <button id="btn-txt" class="btn btn-ghost" disabled title="Tải xuống tệp văn bản">Tải .TXT</button>
+          <button id="btn-srt" class="btn btn-ghost" disabled title="Tải phụ đề SRT">Tải .SRT</button>
+          <button id="btn-wav" class="btn btn-ghost" hidden title="Lưu bản ghi âm WAV">Lưu .WAV</button>
+          <button id="btn-clear" class="btn btn-ghost btn-danger" disabled title="Xóa nội dung">Xóa</button>
+        </div>
+      </div>
+
+      <div id="transcript-output" class="transcript-output" aria-live="polite">
+        <div class="empty-state">
+          <p class="empty-title">Chưa có nội dung</p>
+          <p class="empty-desc">Bấm <strong>Ghi âm</strong> để nói trực tiếp qua micro, hoặc <strong>kéo thả tệp âm thanh / video</strong> (MP3, WAV, M4A, MP4…) vào khung này.</p>
+        </div>
+      </div>
+    </section>
+
+    <footer class="footer">
+      Sử dụng mã nguồn mở <a href="https://github.com/dkaraush/tinyasr" target="_blank" rel="noopener">dkaraush/tinyasr</a> (Apache 2.0) &amp; mô hình từ <a href="https://huggingface.co/TelegramMessenger/TinyASR" target="_blank" rel="noopener">TelegramMessenger/TinyASR</a>.
+    </footer>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>
