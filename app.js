@@ -7,8 +7,8 @@
   const HF_MODELS_BASE = "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/";
 
   const LANG_CONFIG = {
-    vi: { file: "vi.tzf", lang: "vi", label: "Tiếng Việt", mb: 35.1 },
-    en: { file: "en-ru-uk.tzf", lang: "en", label: "Tiếng Anh", mb: 33.4 },
+    vi: { file: "vi.tzf", lang: "vi", label: "Tiếng Việt", targetLang: "en", targetLabel: "Tiếng Anh", dirLabel: "Việt → Anh", mb: 35.1 },
+    en: { file: "en-ru-uk.tzf", lang: "en", label: "Tiếng Anh", targetLang: "vi", targetLabel: "Tiếng Việt", dirLabel: "Anh → Việt", mb: 33.4 },
   };
 
   // --- Worker scripts (inline Blob so app works from any static host) ---
@@ -216,6 +216,13 @@
   const loadedModels = {};
   const loadingModels = {};
 
+  // --- Translation state ---
+  let translatedText = "";
+  let lastTranslatedInput = "";
+  let translateTimer = null;
+  let translateSeq = 0;
+  let translateAbort = null;
+
   const threads =
     self.crossOriginIsolated && typeof SharedArrayBuffer === "function"
       ? Math.min(4, navigator.hardwareConcurrency || 1)
@@ -245,12 +252,122 @@
     $("file-label").classList.toggle("disabled", isBusy);
   }
 
+  function setTranslateStatus(msg, isError = false) {
+    const el = $("translate-status");
+    if (!msg) {
+      el.hidden = true;
+      el.textContent = "";
+      el.classList.remove("error");
+      return;
+    }
+    el.hidden = false;
+    el.textContent = msg;
+    el.classList.toggle("error", isError);
+  }
+
+  function syncLangLabels() {
+    const cfg = LANG_CONFIG[$("select-lang").value];
+    $("translate-dir-pill").textContent = cfg.dirLabel;
+    $("source-title").textContent = `Văn bản gốc (${cfg.label})`;
+    $("target-title").textContent = `Bản dịch (${cfg.targetLabel})`;
+  }
+
+  function syncTranslateLayout() {
+    const enabled = $("toggle-translate").checked;
+    const grid = $("panels-grid");
+    const container = $("app-container");
+    $("translation-card").hidden = !enabled;
+    grid.classList.toggle("bilingual", enabled);
+    container.classList.toggle("single-pane", !enabled);
+    if (enabled && getPlainText()) {
+      triggerTranslation(true);
+    }
+  }
+
   function updateExportButtons() {
     const hasWords = paras.some(p => p.length > 0) || openW.length > 0;
+    const hasCommitted = getPlainText().length > 0;
     $("btn-copy").disabled = !hasWords;
     $("btn-txt").disabled = !hasWords;
     $("btn-srt").disabled = !hasWords;
     $("btn-clear").disabled = !hasWords && !recording;
+    $("btn-retranslate").disabled = !hasCommitted;
+    $("btn-copy-trans").disabled = !translatedText;
+    $("btn-txt-trans").disabled = !translatedText;
+  }
+
+  function renderTranslation() {
+    const out = $("translation-output");
+    if (!translatedText) {
+      out.innerHTML = `
+        <div class="empty-state">
+          <p class="empty-title">Bản dịch sẽ hiện tại đây</p>
+          <p class="empty-desc">Khi bạn nói hoặc tải tệp lên, hệ thống sẽ tự động dịch hai chiều Anh ↔ Việt qua Cloudflare Workers AI.</p>
+        </div>
+      `;
+    } else {
+      out.textContent = translatedText;
+      out.scrollTop = out.scrollHeight;
+    }
+    updateExportButtons();
+  }
+
+  // --- Cloudflare Workers AI translation ---
+  function scheduleTranslation(delayMs = 900) {
+    if (!$("toggle-translate").checked) return;
+    clearTimeout(translateTimer);
+    translateTimer = setTimeout(() => triggerTranslation(false), delayMs);
+  }
+
+  async function triggerTranslation(force = false) {
+    clearTimeout(translateTimer);
+    const text = getPlainText();
+    if (!text) return;
+
+    const cfg = LANG_CONFIG[$("select-lang").value];
+    const cacheKey = `${cfg.lang}->${cfg.targetLang}:${text}`;
+    if (!force && cacheKey === lastTranslatedInput) return;
+
+    if (translateAbort) translateAbort.abort();
+    translateAbort = new AbortController();
+    const seq = ++translateSeq;
+
+    setTranslateStatus("Đang dịch…");
+
+    try {
+      const res = await fetch("/api/translate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text,
+          sourceLang: cfg.lang,
+          targetLang: cfg.targetLang,
+        }),
+        signal: translateAbort.signal,
+      });
+
+      if (seq !== translateSeq) return;
+
+      if (res.status === 404 || res.status === 405 || res.status === 501) {
+        setTranslateStatus("Cần chạy trên Cloudflare Workers", true);
+        return;
+      }
+
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setTranslateStatus(data.error || `Lỗi dịch (${res.status})`, true);
+        return;
+      }
+
+      translatedText = (data.translatedText || "").trim();
+      lastTranslatedInput = cacheKey;
+      setTranslateStatus("Đã dịch");
+      renderTranslation();
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+      if (seq !== translateSeq) return;
+      setTranslateStatus("Không kết nối được API dịch", true);
+    }
   }
 
   // --- Network & decompression helpers ---
@@ -396,6 +513,8 @@
   }
 
   function clearAll() {
+    clearTimeout(translateTimer);
+    if (translateAbort) translateAbort.abort();
     const player = $("media-player");
     paraSrc.forEach(u => {
       if (u && u.startsWith("blob:") && u !== player.src) URL.revokeObjectURL(u);
@@ -405,6 +524,9 @@
     openW = [];
     tailW = [];
     recAudio = [];
+    translatedText = "";
+    lastTranslatedInput = "";
+    setTranslateStatus("");
     $("btn-wav").hidden = true;
     $("player-wrap").hidden = true;
     player.pause();
@@ -412,6 +534,7 @@
     setSpeed("");
     renderFrozen();
     renderAll();
+    renderTranslation();
   }
 
   // --- Worker lifecycle ---
@@ -430,24 +553,34 @@
         delete loadingModels[m.file];
       }
     } else if (m.type === "events") {
+      let committedChanged = false;
       for (const e of m.ev) {
         if (e.type === "commit") {
           paras[paras.length - 1].push(...e.words);
           renderFrozen();
           openW = [];
           tailW = [];
+          committedChanged = true;
         } else if (e.type === "replace") {
           const cur = paras[paras.length - 1];
           cur.splice(0, cur.length, ...e.words);
           renderFrozen();
           openW = [];
           tailW = [];
+          committedChanged = true;
         } else if (e.type === "partial") {
           openW = e.open || [];
           tailW = e.tail || [];
         }
       }
       renderAll();
+      if (committedChanged && recording) {
+        scheduleTranslation(900);
+      }
+    } else if (m.type === "stopped") {
+      if ($("toggle-translate").checked && getPlainText()) {
+        triggerTranslation(false);
+      }
     } else if (m.type === "progress") {
       setStatus(`Đang nhận dạng… ${Math.round(m.done * 100)}%`);
     } else if (m.type === "filedone") {
@@ -455,6 +588,9 @@
       setSpeed(speed);
       setStatus(`Hoàn tất trong ${m.elapsed.toFixed(2)} giây (tệp dài ${m.totalSec.toFixed(1)} giây).`);
       setBusy(false);
+      if ($("toggle-translate").checked && getPlainText()) {
+        triggerTranslation(false);
+      }
     } else if (m.type === "error") {
       setStatus("Lỗi: " + m.text, true);
       setBusy(false);
@@ -462,6 +598,9 @@
   }
 
   async function boot() {
+    syncLangLabels();
+    syncTranslateLayout();
+
     if (!self.crossOriginIsolated && window.isSecureContext && "serviceWorker" in navigator) {
       try {
         await navigator.serviceWorker.register("sw.js");
@@ -758,6 +897,15 @@
 
   // --- Event bindings ---
   $("btn-mic").addEventListener("click", toggleMic);
+  $("select-lang").addEventListener("change", () => {
+    syncLangLabels();
+    if ($("toggle-translate").checked && getPlainText()) {
+      triggerTranslation(true);
+    }
+  });
+  $("toggle-translate").addEventListener("change", syncTranslateLayout);
+  $("btn-retranslate").addEventListener("click", () => triggerTranslation(true));
+
   $("input-file").addEventListener("change", ev => {
     const file = ev.target.files?.[0];
     if (file) transcribeFile(file);
@@ -818,9 +966,21 @@
     setTimeout(() => { btn.textContent = "Sao chép"; }, 1400);
   });
 
+  $("btn-copy-trans").addEventListener("click", async () => {
+    if (!translatedText) return;
+    await navigator.clipboard.writeText(translatedText);
+    const btn = $("btn-copy-trans");
+    btn.textContent = "Đã chép!";
+    setTimeout(() => { btn.textContent = "Sao chép"; }, 1400);
+  });
+
   $("btn-txt").addEventListener("click", () => {
     const text = getPlainText();
     if (text) downloadBlob(new Blob([text], { type: "text/plain;charset=utf-8" }), "tinyasr-transcript.txt");
+  });
+
+  $("btn-txt-trans").addEventListener("click", () => {
+    if (translatedText) downloadBlob(new Blob([translatedText], { type: "text/plain;charset=utf-8" }), "tinyasr-translation.txt");
   });
 
   $("btn-srt").addEventListener("click", () => {
