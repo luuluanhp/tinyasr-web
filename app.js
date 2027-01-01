@@ -216,12 +216,19 @@
   const loadedModels = {};
   const loadingModels = {};
 
-  // --- Translation state ---
-  let translatedText = "";
-  let lastTranslatedInput = "";
-  let translateTimer = null;
-  let translateSeq = 0;
-  let translateAbort = null;
+  // --- Real-time incremental translation state ---
+  const sentenceCache = new Map(); // `${src}->${dst}:${sentence}` -> translated
+  const localTranslators = new Map(); // `${src}->${dst}` -> Chrome Translator instance | null
+  let committedTransText = "";
+  let streamingSegmentText = "";
+  let livePartialTransText = "";
+  let commitQueueRunning = false;
+  let commitQueueDirty = false;
+  let commitAbort = null;
+  let partialTimer = null;
+  let partialAbort = null;
+  let lastPartialInput = "";
+  let translateEngineLabel = "";
 
   const threads =
     self.crossOriginIsolated && typeof SharedArrayBuffer === "function"
@@ -274,100 +281,319 @@
 
   function syncTranslateLayout() {
     const enabled = $("toggle-translate").checked;
-    const grid = $("panels-grid");
-    const container = $("app-container");
     $("translation-card").hidden = !enabled;
-    grid.classList.toggle("bilingual", enabled);
-    container.classList.toggle("single-pane", !enabled);
+    $("panels-grid").classList.toggle("bilingual", enabled);
+    $("app-container").classList.toggle("single-pane", !enabled);
     if (enabled && getPlainText()) {
-      triggerTranslation(true);
+      syncCommittedTranslations();
     }
+  }
+
+  function getFullTranslatedText() {
+    return [committedTransText, streamingSegmentText].filter(Boolean).join(" ").trim();
   }
 
   function updateExportButtons() {
     const hasWords = paras.some(p => p.length > 0) || openW.length > 0;
     const hasCommitted = getPlainText().length > 0;
+    const hasTrans = getFullTranslatedText().length > 0;
     $("btn-copy").disabled = !hasWords;
     $("btn-txt").disabled = !hasWords;
     $("btn-srt").disabled = !hasWords;
     $("btn-clear").disabled = !hasWords && !recording;
     $("btn-retranslate").disabled = !hasCommitted;
-    $("btn-copy-trans").disabled = !translatedText;
-    $("btn-txt-trans").disabled = !translatedText;
+    $("btn-copy-trans").disabled = !hasTrans;
+    $("btn-txt-trans").disabled = !hasTrans;
   }
+
+  // --- Real-time translation rendering ---
+  const transCommittedEl = document.createElement("span");
+  const transStreamEl = document.createElement("span");
+  const transLiveEl = document.createElement("span");
+  transLiveEl.className = "tail";
 
   function renderTranslation() {
     const out = $("translation-output");
-    if (!translatedText) {
+    if (!committedTransText && !streamingSegmentText && !livePartialTransText) {
       out.innerHTML = `
         <div class="empty-state">
           <p class="empty-title">Bản dịch sẽ hiện tại đây</p>
-          <p class="empty-desc">Khi bạn nói hoặc tải tệp lên, hệ thống sẽ tự động dịch hai chiều Anh ↔ Việt qua Cloudflare Workers AI.</p>
+          <p class="empty-desc">Khi bạn nói hoặc tải tệp lên, hệ thống sẽ tự động dịch realtime từng câu Anh ↔ Việt.</p>
         </div>
       `;
-    } else {
-      out.textContent = translatedText;
-      out.scrollTop = out.scrollHeight;
+      updateExportButtons();
+      return;
     }
+    if (!out.contains(transCommittedEl)) {
+      out.innerHTML = "";
+      out.append(transCommittedEl, transStreamEl, transLiveEl);
+    }
+    transCommittedEl.textContent = committedTransText;
+    const sep1 = committedTransText && streamingSegmentText ? " " : "";
+    transStreamEl.textContent = streamingSegmentText ? sep1 + streamingSegmentText : "";
+    const hasSolid = Boolean(committedTransText || streamingSegmentText);
+    const sep2 = hasSolid && livePartialTransText ? " " : "";
+    transLiveEl.textContent = livePartialTransText ? sep2 + livePartialTransText : "";
+    out.scrollTop = out.scrollHeight;
     updateExportButtons();
   }
 
-  // --- Cloudflare Workers AI translation ---
-  function scheduleTranslation(delayMs = 900) {
-    if (!$("toggle-translate").checked) return;
-    clearTimeout(translateTimer);
-    translateTimer = setTimeout(() => triggerTranslation(false), delayMs);
+  // --- Sentence splitting for incremental caching ---
+  function splitSentences(text) {
+    const paragraphs = text.split(/\n{2,}/).map(p => p.trim()).filter(Boolean);
+    return paragraphs.map(p => {
+      const parts = p.match(/[^.!?…\n]+[.!?…]*/g) || [p];
+      const merged = [];
+      for (const raw of parts) {
+        const s = raw.trim();
+        if (!s) continue;
+        // Keep very short fragments attached to previous sentence for natural translation
+        if (merged.length && merged[merged.length - 1].length < 24 && merged[merged.length - 1].length + s.length < 260) {
+          merged[merged.length - 1] += " " + s;
+        } else {
+          merged.push(s);
+        }
+      }
+      return merged;
+    });
   }
 
-  async function triggerTranslation(force = false) {
-    clearTimeout(translateTimer);
-    const text = getPlainText();
-    if (!text) return;
+  // --- Engine 1: Chrome Built-in On-Device Translator API (~20-50ms, 0ms network) ---
+  async function getLocalTranslator(sourceLang, targetLang) {
+    const key = `${sourceLang}->${targetLang}`;
+    if (localTranslators.has(key)) return localTranslators.get(key);
+    if (typeof self.Translator !== "function") {
+      localTranslators.set(key, null);
+      return null;
+    }
+    try {
+      const avail = await self.Translator.availability({ sourceLanguage: sourceLang, targetLanguage: targetLang });
+      if (avail === "available") {
+        const tr = await self.Translator.create({ sourceLanguage: sourceLang, targetLanguage: targetLang });
+        localTranslators.set(key, tr);
+        translateEngineLabel = "On-device";
+        return tr;
+      }
+    } catch {}
+    localTranslators.set(key, null);
+    return null;
+  }
+
+  // --- Engine 2: Cloudflare Workers AI SSE Streaming (~150-300ms TTFT) ---
+  async function streamWorkersAiTranslate(text, sourceLang, targetLang, signal, onUpdate) {
+    const res = await fetch("/api/translate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text, sourceLang, targetLang, stream: true }),
+      signal,
+    });
+
+    if (res.status === 404 || res.status === 405 || res.status === 501) {
+      throw new Error("Cần chạy trên Cloudflare Workers");
+    }
+
+    const ct = res.headers.get("content-type") || "";
+    if (!res.ok) {
+      const errData = await res.json().catch(() => ({}));
+      throw new Error(errData.error || `Lỗi dịch (${res.status})`);
+    }
+
+    if (!ct.includes("text/event-stream") || !res.body) {
+      const data = await res.json();
+      const out = (data.translatedText || "").trim();
+      onUpdate(out);
+      return out;
+    }
+
+    translateEngineLabel = "Streaming";
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let full = "";
+
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() || "";
+
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line.startsWith("data:")) continue;
+        const payload = line.slice(5).trim();
+        if (!payload || payload === "[DONE]") continue;
+        try {
+          const obj = JSON.parse(payload);
+          const token = obj.response ?? obj.choices?.[0]?.delta?.content ?? "";
+          if (token) {
+            full += token;
+            onUpdate(full.trimStart());
+          }
+        } catch {}
+      }
+    }
+    return full.trim();
+  }
+
+  async function translateOneSegment(text, sourceLang, targetLang, signal, onUpdate) {
+    const local = await getLocalTranslator(sourceLang, targetLang);
+    if (local) {
+      const result = (await local.translate(text)).trim();
+      onUpdate(result);
+      return result;
+    }
+    return streamWorkersAiTranslate(text, sourceLang, targetLang, signal, onUpdate);
+  }
+
+  // --- Incremental queue for committed sentences (never re-translates cached sentences) ---
+  function rebuildCommittedFromCache(paraSentences, sourceLang, targetLang) {
+    const builtParas = [];
+    for (const sents of paraSentences) {
+      const doneSents = [];
+      for (const s of sents) {
+        const cached = sentenceCache.get(`${sourceLang}->${targetLang}:${s}`);
+        if (cached !== undefined) doneSents.push(cached);
+        else break;
+      }
+      if (doneSents.length) builtParas.push(doneSents.join(" "));
+    }
+    return builtParas.join("\n\n");
+  }
+
+  async function syncCommittedTranslations(forceClear = false) {
+    if (!$("toggle-translate").checked) return;
+    if (forceClear) {
+      sentenceCache.clear();
+      committedTransText = "";
+      streamingSegmentText = "";
+    }
+    if (commitQueueRunning) {
+      commitQueueDirty = true;
+      return;
+    }
+
+    commitQueueRunning = true;
+    try {
+      do {
+        commitQueueDirty = false;
+        const plain = getPlainText();
+        if (!plain) {
+          committedTransText = "";
+          streamingSegmentText = "";
+          renderTranslation();
+          setTranslateStatus("");
+          break;
+        }
+
+        const cfg = LANG_CONFIG[$("select-lang").value];
+        const paraSentences = splitSentences(plain);
+        committedTransText = rebuildCommittedFromCache(paraSentences, cfg.lang, cfg.targetLang);
+        renderTranslation();
+
+        let translatedAny = false;
+        for (const sents of paraSentences) {
+          for (const sentence of sents) {
+            const key = `${cfg.lang}->${cfg.targetLang}:${sentence}`;
+            if (sentenceCache.has(key)) continue;
+
+            translatedAny = true;
+            setTranslateStatus("Đang dịch…");
+            if (commitAbort) commitAbort.abort();
+            commitAbort = new AbortController();
+
+            streamingSegmentText = "";
+            const out = await translateOneSegment(
+              sentence,
+              cfg.lang,
+              cfg.targetLang,
+              commitAbort.signal,
+              partial => {
+                streamingSegmentText = partial;
+                renderTranslation();
+              }
+            );
+            sentenceCache.set(key, out);
+            streamingSegmentText = "";
+            committedTransText = rebuildCommittedFromCache(paraSentences, cfg.lang, cfg.targetLang);
+            // Clear live preview once its sentence is committed
+            livePartialTransText = "";
+            renderTranslation();
+
+            if (commitQueueDirty) break;
+          }
+          if (commitQueueDirty) break;
+        }
+
+        if (!commitQueueDirty) {
+          setTranslateStatus(translatedAny || committedTransText ? `Realtime · ${translateEngineLabel || "Streaming"}` : "");
+        }
+      } while (commitQueueDirty);
+    } catch (err) {
+      if (err && err.name !== "AbortError") {
+        setTranslateStatus(err.message || "Lỗi dịch", true);
+      }
+    } finally {
+      commitQueueRunning = false;
+    }
+  }
+
+  // --- Live preview translation for the sentence currently being spoken ---
+  function getOpenSpeechText() {
+    const combined = [...openW, ...tailW];
+    return combined
+      .map((w, i) => (w.text === "\n" || w.text === "\n\n" ? " " : (i && !w.join ? " " : "") + w.text))
+      .join("")
+      .trim();
+  }
+
+  function schedulePartialPreview() {
+    if (!$("toggle-translate").checked || !recording) return;
+    const text = getOpenSpeechText();
+    if (!text) {
+      if (livePartialTransText) {
+        livePartialTransText = "";
+        renderTranslation();
+      }
+      return;
+    }
+
+    const wordCount = text.split(/\s+/).length;
+    if (wordCount < 3) return;
+    if (text === lastPartialInput) return;
 
     const cfg = LANG_CONFIG[$("select-lang").value];
-    const cacheKey = `${cfg.lang}->${cfg.targetLang}:${text}`;
-    if (!force && cacheKey === lastTranslatedInput) return;
+    const hasLocal = Boolean(localTranslators.get(`${cfg.lang}->${cfg.targetLang}`));
+    const delay = hasLocal ? 180 : 480;
 
-    if (translateAbort) translateAbort.abort();
-    translateAbort = new AbortController();
-    const seq = ++translateSeq;
+    clearTimeout(partialTimer);
+    partialTimer = setTimeout(async () => {
+      if (!recording || !$("toggle-translate").checked) return;
+      const latest = getOpenSpeechText();
+      if (!latest || latest === lastPartialInput) return;
+      lastPartialInput = latest;
 
-    setTranslateStatus("Đang dịch…");
+      if (partialAbort) partialAbort.abort();
+      partialAbort = new AbortController();
 
-    try {
-      const res = await fetch("/api/translate", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          text,
-          sourceLang: cfg.lang,
-          targetLang: cfg.targetLang,
-        }),
-        signal: translateAbort.signal,
-      });
-
-      if (seq !== translateSeq) return;
-
-      if (res.status === 404 || res.status === 405 || res.status === 501) {
-        setTranslateStatus("Cần chạy trên Cloudflare Workers", true);
-        return;
+      try {
+        await translateOneSegment(
+          latest,
+          cfg.lang,
+          cfg.targetLang,
+          partialAbort.signal,
+          preview => {
+            if (!recording) return;
+            livePartialTransText = preview;
+            renderTranslation();
+          }
+        );
+      } catch (err) {
+        if (err && err.name !== "AbortError") {
+          console.warn("Partial preview translate:", err);
+        }
       }
-
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        setTranslateStatus(data.error || `Lỗi dịch (${res.status})`, true);
-        return;
-      }
-
-      translatedText = (data.translatedText || "").trim();
-      lastTranslatedInput = cacheKey;
-      setTranslateStatus("Đã dịch");
-      renderTranslation();
-    } catch (err) {
-      if (err && err.name === "AbortError") return;
-      if (seq !== translateSeq) return;
-      setTranslateStatus("Không kết nối được API dịch", true);
-    }
+    }, delay);
   }
 
   // --- Network & decompression helpers ---
@@ -513,8 +739,9 @@
   }
 
   function clearAll() {
-    clearTimeout(translateTimer);
-    if (translateAbort) translateAbort.abort();
+    clearTimeout(partialTimer);
+    if (commitAbort) commitAbort.abort();
+    if (partialAbort) partialAbort.abort();
     const player = $("media-player");
     paraSrc.forEach(u => {
       if (u && u.startsWith("blob:") && u !== player.src) URL.revokeObjectURL(u);
@@ -524,8 +751,10 @@
     openW = [];
     tailW = [];
     recAudio = [];
-    translatedText = "";
-    lastTranslatedInput = "";
+    committedTransText = "";
+    streamingSegmentText = "";
+    livePartialTransText = "";
+    lastPartialInput = "";
     setTranslateStatus("");
     $("btn-wav").hidden = true;
     $("player-wrap").hidden = true;
@@ -554,6 +783,7 @@
       }
     } else if (m.type === "events") {
       let committedChanged = false;
+      let partialChanged = false;
       for (const e of m.ev) {
         if (e.type === "commit") {
           paras[paras.length - 1].push(...e.words);
@@ -571,15 +801,22 @@
         } else if (e.type === "partial") {
           openW = e.open || [];
           tailW = e.tail || [];
+          partialChanged = true;
         }
       }
       renderAll();
-      if (committedChanged && recording) {
-        scheduleTranslation(900);
+      if (committedChanged) {
+        syncCommittedTranslations(false);
+      } else if (partialChanged) {
+        schedulePartialPreview();
       }
     } else if (m.type === "stopped") {
+      clearTimeout(partialTimer);
+      if (partialAbort) partialAbort.abort();
+      livePartialTransText = "";
+      renderTranslation();
       if ($("toggle-translate").checked && getPlainText()) {
-        triggerTranslation(false);
+        syncCommittedTranslations(false);
       }
     } else if (m.type === "progress") {
       setStatus(`Đang nhận dạng… ${Math.round(m.done * 100)}%`);
@@ -589,7 +826,7 @@
       setStatus(`Hoàn tất trong ${m.elapsed.toFixed(2)} giây (tệp dài ${m.totalSec.toFixed(1)} giây).`);
       setBusy(false);
       if ($("toggle-translate").checked && getPlainText()) {
-        triggerTranslation(false);
+        syncCommittedTranslations(false);
       }
     } else if (m.type === "error") {
       setStatus("Lỗi: " + m.text, true);
@@ -600,6 +837,9 @@
   async function boot() {
     syncLangLabels();
     syncTranslateLayout();
+    // Warm up Chrome on-device translator check in background
+    const initCfg = LANG_CONFIG[$("select-lang").value];
+    getLocalTranslator(initCfg.lang, initCfg.targetLang).catch(() => {});
 
     if (!self.crossOriginIsolated && window.isSecureContext && "serviceWorker" in navigator) {
       try {
@@ -899,12 +1139,14 @@
   $("btn-mic").addEventListener("click", toggleMic);
   $("select-lang").addEventListener("change", () => {
     syncLangLabels();
+    const cfg = LANG_CONFIG[$("select-lang").value];
+    getLocalTranslator(cfg.lang, cfg.targetLang).catch(() => {});
     if ($("toggle-translate").checked && getPlainText()) {
-      triggerTranslation(true);
+      syncCommittedTranslations(false);
     }
   });
   $("toggle-translate").addEventListener("change", syncTranslateLayout);
-  $("btn-retranslate").addEventListener("click", () => triggerTranslation(true));
+  $("btn-retranslate").addEventListener("click", () => syncCommittedTranslations(true));
 
   $("input-file").addEventListener("change", ev => {
     const file = ev.target.files?.[0];
@@ -967,8 +1209,9 @@
   });
 
   $("btn-copy-trans").addEventListener("click", async () => {
-    if (!translatedText) return;
-    await navigator.clipboard.writeText(translatedText);
+    const text = getFullTranslatedText();
+    if (!text) return;
+    await navigator.clipboard.writeText(text);
     const btn = $("btn-copy-trans");
     btn.textContent = "Đã chép!";
     setTimeout(() => { btn.textContent = "Sao chép"; }, 1400);
@@ -980,7 +1223,8 @@
   });
 
   $("btn-txt-trans").addEventListener("click", () => {
-    if (translatedText) downloadBlob(new Blob([translatedText], { type: "text/plain;charset=utf-8" }), "tinyasr-translation.txt");
+    const text = getFullTranslatedText();
+    if (text) downloadBlob(new Blob([text], { type: "text/plain;charset=utf-8" }), "tinyasr-translation.txt");
   });
 
   $("btn-srt").addEventListener("click", () => {
